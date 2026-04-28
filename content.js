@@ -173,12 +173,12 @@ async function handleGenerateImage(prompt, images, directory, index, total) {
 
         // ========== 步骤 5.5: 捕获当前生成的图片URL ==========
         // 传入生成前的图片数量，用于验证新图片是否出现
-        await captureCurrentImageUrl(index, preGenerationImageCount);
+        // 这里不需要+1，因为captureCurrentImageUrl中判断条件是 validImages.length > preCount
+        await captureCurrentImageUrl(index, preGenerationImageCount, directory);
 
         // ========== 步骤 6: 检查是否是最后一张，如果是则触发批量下载 ==========
         if (index === total) {
-            console.log(`🎉 所有图片生成完毕，开始批量下载...`);
-            await batchDownloadImagesFromList(directory);
+            console.log(`🎉 所有图片生成完毕`);
         } else {
             console.log(`⏳ 等待下一张任务...`);
         }
@@ -519,7 +519,7 @@ async function waitForImageGeneration() {
 // ========== 捕获当前生成的图片URL ==========
 // ========== 统计有效图片数量 ==========
 function countValidImages() {
-    const images = Array.from(document.querySelectorAll('img[src*="googleusercontent.com"]'));
+    const images = Array.from(document.querySelectorAll('img[src*="blob:https://gemini.google.com"]'));
     const validImages = images.filter(img => {
         if (!img.src) return false;
         // 尺寸过滤
@@ -545,16 +545,11 @@ async function captureCurrentImageUrl(index, preCount) {
         let validImages = [];
 
         while (Date.now() - startTime < maxWaitTime) {
-            // 获取当前有效图片
-            const images = Array.from(document.querySelectorAll('img[src*="googleusercontent.com"]'));
+            const images = Array.from(document.querySelectorAll('img[src*="blob:https://gemini.google.com"]'));
             validImages = images.filter(img => {
-                if (!img.complete) return false;
-                if (!img.src) return false;
-                // 尺寸过滤
+                if (!img.complete || !img.src) return false;
                 if (img.naturalWidth <= 200 || img.naturalHeight <= 200) return false;
-                // 排除头像和图标
-                if (img.src.includes('profile_photo')) return false;
-                if (img.src.includes('nano-banana')) return false;
+                if (img.src.includes('profile_photo') || img.src.includes('nano-banana')) return false;
                 return true;
             });
 
@@ -581,20 +576,48 @@ async function captureCurrentImageUrl(index, preCount) {
         // 4. 取最后一张（最新生成的）
         const targetImg = validImages[validImages.length - 1];
         const originalUrl = targetImg.src;
-
-        // 5. 高清化处理
         const fullSizeUrl = getFullSizeImageUrl(originalUrl);
-
         console.log(`[Capture ${index}] 捕获成功: ${fullSizeUrl}`);
 
-        // 6. 存入列表
-        batchImageUrls.push({
-            index: index,
-            url: fullSizeUrl
+        // 构造文件名
+        let filename = `page${index}.png`;
+        if (directory) {
+            const cleanDir = directory.replace(/^\/+|\/+$/g, '');
+            if (cleanDir) {
+                filename = `${cleanDir}/${filename}`;
+            }
+        }
+
+        // --- 核心修改：立即缩放并交给后台下载 ---
+        console.log(`[Capture ${index}] 正在调整尺寸并转换为 Base64...`);
+        const TARGET_WIDTH = 1376;
+        const TARGET_HEIGHT = 768;
+
+        let base64Url;
+        try {
+            base64Url = await resizeImageToBase64(fullSizeUrl, TARGET_WIDTH, TARGET_HEIGHT);
+        } catch (e) {
+            console.error(`❌ [Capture ${index}] 尺寸调整失败:`, e);
+            // 如果缩放失败，尝试直接转换而不缩放
+            base64Url = await blobUrlToBase64(fullSizeUrl);
+        }
+
+        // 发送给 Background 静默下载
+        console.log(`[Capture ${index}] 发送下载请求到后台...`);
+        chrome.runtime.sendMessage({
+            action: 'download_hq',
+            url: base64Url,
+            filename: filename
+        }, (response) => {
+            if (chrome.runtime.lastError) {
+                console.error(`❌ [Capture ${index}] 通信错误:`, chrome.runtime.lastError.message);
+            } else {
+                console.log(`✅ [Capture ${index}] 图片已触发后台下载`);
+            }
         });
 
     } catch (error) {
-        console.error(`❌ [Capture ${index}] 捕获失败:`, error.message);
+        console.error(`❌ [Capture ${index}] 处理失败:`, error.message);
     }
 }
 
@@ -612,7 +635,7 @@ async function batchDownloadImagesFromList(directory) {
         for (let i = 0; i < batchImageUrls.length; i++) {
             const item = batchImageUrls[i];
             const pageIndex = item.index;
-            const url = item.url;
+            let url = item.url;
 
             console.log(`[Batch Download] 处理第 ${pageIndex} 张...`);
 
@@ -625,8 +648,21 @@ async function batchDownloadImagesFromList(directory) {
                 }
             }
 
+            const TARGET_WIDTH = 1376;
+            const TARGET_HEIGHT = 768;
+
+            try {
+                // 🌟 使用 Canvas 重新设定图片的像素尺寸并返回 Base64
+                // 注意：不管是 blob: 还是 普通的 http 链接，都可以这样处理
+                console.log(url)
+                url = await resizeImageToBase64(url, TARGET_WIDTH, TARGET_HEIGHT);
+            } catch (e) {
+                console.error(`❌ [Batch Download] 图片 ${pageIndex} 尺寸调整失败:`, e);
+                continue; // 处理失败则跳过这张图片
+            }
+
             // 发送下载请求
-            console.log(`[Batch Download] 发送下载请求: URL=${url?.substring(0, 80)}...`);
+            console.log(`[Batch Download] 发送下载请求...`);
             chrome.runtime.sendMessage({
                 action: 'download_hq',
                 url: url,
@@ -635,6 +671,7 @@ async function batchDownloadImagesFromList(directory) {
                 if (chrome.runtime.lastError) {
                     console.error(`❌ [Batch Download] 图片 ${pageIndex} 通信错误:`, chrome.runtime.lastError.message);
                 } else if (response && response.status === 'success') {
+                    console.log(url)
                     console.log(`✅ [Batch Download] 图片 ${pageIndex} 下载已启动`);
                 } else {
                     console.error(`❌ [Batch Download] 图片 ${pageIndex} 下载失败, 响应:`, response);
@@ -652,6 +689,53 @@ async function batchDownloadImagesFromList(directory) {
     }
 }
 
+/**
+ * 调整图片尺寸并返回 Base64 数据
+ * @param {string} imageUrl - 原始图片URL (支持 blob: 或 http 链接)
+ * @param {number} targetWidth - 目标宽度像素
+ * @param {number} targetHeight - 目标高度像素
+ * @returns {Promise<string>} 返回 Base64 (Data URL)
+ */
+async function resizeImageToBase64(imageUrl, targetWidth, targetHeight) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        // 设置跨域属性，以防处理外部图片时 Canvas 被污染报错
+        img.crossOrigin = "Anonymous";
+
+        img.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = targetWidth;
+            canvas.height = targetHeight;
+            const ctx = canvas.getContext('2d');
+
+            // 将原图绘制到指定尺寸的 Canvas 上（这会自动缩放图片）
+            ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+            // 导出为 PNG 格式的 Base64
+            resolve(canvas.toDataURL('image/png', 1.0));
+        };
+
+        img.onerror = () => reject(new Error('图片加载失败，无法调整尺寸'));
+        img.src = imageUrl;
+    });
+}
+
+/**
+ * 将 Blob URL 转换为 Base64 数据
+ * @param {string} blobUrl - 原始 blob: 链接
+ * @returns {Promise<string>} 返回 Base64 (Data URL)
+ */
+async function blobUrlToBase64(blobUrl) {
+    const response = await fetch(blobUrl);
+    const blob = await response.blob();
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(reader.result); // 返回 Data URL (Base64)
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+    });
+}
+
 // ========== 获取完整尺寸图片 URL ==========
 // Google CDN URL 格式示例：
 // - https://lh3.googleusercontent.com/a/xxx=s64-c
@@ -660,7 +744,12 @@ async function batchDownloadImagesFromList(directory) {
 // - https://lh3.googleusercontent.com/xxx (无参数)
 // 目标：替换为 =s0 获取原图尺寸
 function getFullSizeImageUrl(originalUrl) {
-    if (!originalUrl || !originalUrl.includes('googleusercontent.com')) {
+    // if (!originalUrl || (!originalUrl.includes('googleusercontent.com') && !originalUrl.startsWith('blob:'))) {
+    if (!originalUrl ||  !originalUrl.startsWith('blob:')) {
+        return originalUrl;
+    }
+
+    if (originalUrl.startsWith('blob:')) {
         return originalUrl;
     }
 
