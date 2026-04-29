@@ -12,6 +12,7 @@
 - [使用指南](#-第四部分使用指南)
 - [疑难杂症排除](#-第五部分疑难杂症排除)
 - [开源协议与版权](#-第六部分开源协议与版权)
+- [gemini 图片格式变了，如何修改](#-第七部分：gemini 图片格式变了，如何修改)
 
 ---
 
@@ -244,3 +245,15 @@
 ---
 
 **享受批量生图的乐趣！** 🍌
+
+## 📜 第七部分：gemini 图片格式变了，如何修改
+1. 修改 img 标签选择器
+```
+const images = Array.from(document.querySelectorAll('img[src*="blob:https://gemini.google.com"]'));
+```
+2. 修改去除水印的方法
+```
+a. 新增新的水印图片，比如 images/bg_37.png
+b. 修改水印的位置坐标和大小
+c. 修改去水印的算法，适配新的水印图片 lib/removeWatermark.js
+```

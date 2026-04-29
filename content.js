@@ -6,6 +6,7 @@ let currentTask = null;
 let isProcessing = false;
 let isStopped = false; // 中止标志
 let batchImageUrls = []; // 批量下载图片URL缓存
+let watermarkEngine = null; // 水印处理引擎实例
 
 // ============================================
 // Debug Mode - 调试日志
@@ -532,14 +533,13 @@ function countValidImages() {
     return validImages.length;
 }
 
-// ========== 捕获当前生成的图片URL ==========
-async function captureCurrentImageUrl(index, preCount) {
+// ========== 捕获当前生成的图片URL (修改版：跳过尺寸调整) ==========
+async function captureCurrentImageUrl(index, preCount, directory) {
     console.log(`[Capture ${index}] 正在捕获当前图片URL (生成前数量: ${preCount})...`);
 
     try {
         // 1. 轮询等待新图片出现
-        // 有时候"Stop"按钮消失了，但图片DOM还没完全渲染出来
-        const maxWaitTime = 30000; // 30秒超时
+        const maxWaitTime = 30000;
         const startTime = Date.now();
         let foundNewImage = false;
         let validImages = [];
@@ -553,14 +553,11 @@ async function captureCurrentImageUrl(index, preCount) {
                 return true;
             });
 
-            // 检查数量是否增加
             if (validImages.length > preCount) {
                 console.log(`[Capture ${index}] 检测到新图片 (当前数量: ${validImages.length})`);
                 foundNewImage = true;
                 break;
             }
-
-            // 等待一下
             await sleep(500);
         }
 
@@ -573,11 +570,10 @@ async function captureCurrentImageUrl(index, preCount) {
             return;
         }
 
-        // 4. 取最后一张（最新生成的）
+        // 2. 获取最新生成的图片
         const targetImg = validImages[validImages.length - 1];
         const originalUrl = targetImg.src;
-        const fullSizeUrl = getFullSizeImageUrl(originalUrl);
-        console.log(`[Capture ${index}] 捕获成功: ${fullSizeUrl}`);
+        console.log(`[Capture ${index}] 捕获成功，准备处理原图...`);
 
         // 构造文件名
         let filename = `page${index}.png`;
@@ -588,25 +584,26 @@ async function captureCurrentImageUrl(index, preCount) {
             }
         }
 
-        // --- 核心修改：立即缩放并交给后台下载 ---
-        console.log(`[Capture ${index}] 正在调整尺寸并转换为 Base64...`);
-        const TARGET_WIDTH = 1376;
-        const TARGET_HEIGHT = 768;
+        // 3. 加载图片对象 (原尺寸)
+        const image = await loadImageFromUrl(originalUrl);
 
-        let base64Url;
-        try {
-            base64Url = await resizeImageToBase64(fullSizeUrl, TARGET_WIDTH, TARGET_HEIGHT);
-        } catch (e) {
-            console.error(`❌ [Capture ${index}] 尺寸调整失败:`, e);
-            // 如果缩放失败，尝试直接转换而不缩放
-            base64Url = await blobUrlToBase64(fullSizeUrl);
-        }
+        /* --- 已移除调整尺寸步骤 ---
+           不再执行 TARGET_WIDTH/HEIGHT 的 Resize 操作
+        */
 
-        // 发送给 Background 静默下载
+        // 4. 直接去除水印
+        console.log(`[Process ${index}] 正在去除水印 (原图尺寸: ${image.naturalWidth}x${image.naturalHeight})...`);
+        const engine = await getWatermarkEngine();
+
+        // 直接传入原始 Image 对象
+        const cleanCanvas = await engine.removeWatermarkFromImage(image);
+        const finalBase64Url = cleanCanvas.toDataURL('image/png');
+
+        // 5. 发送给 Background 静默下载
         console.log(`[Capture ${index}] 发送下载请求到后台...`);
         chrome.runtime.sendMessage({
             action: 'download_hq',
-            url: base64Url,
+            url: finalBase64Url,
             filename: filename
         }, (response) => {
             if (chrome.runtime.lastError) {
@@ -1110,4 +1107,45 @@ async function ensureProMode() {
     } catch (error) {
         console.warn('⚠️ 尝试切换 Pro 模式时发生异常:', error.message);
     }
+}
+
+/**
+ * 获取或创建水印处理引擎实例
+ */
+async function getWatermarkEngine() {
+    if (!watermarkEngine) {
+        console.log('[Watermark] Initializing WatermarkEngine...');
+        // 确保 WatermarkEngine 已通过 <script> 标签或其它方式在 content script 中可用
+        if (typeof WatermarkEngine === 'undefined') {
+            throw new Error('WatermarkEngine is not available.');
+        }
+        watermarkEngine = await WatermarkEngine.create();
+        console.log('[Watermark] WatermarkEngine initialized.');
+    }
+    return watermarkEngine;
+}
+
+/**
+ * 从URL加载图片为Image对象
+ */
+function loadImageFromUrl(url) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = "Anonymous";
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`Failed to load image from ${url}`));
+        img.src = url;
+    });
+}
+
+/**
+ * 将Canvas或者Image对象调整尺寸并返回 Canvas
+ */
+async function resizeImageFromCanvas(source, targetWidth, targetHeight) {
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(source, 0, 0, targetWidth, targetHeight);
+    return canvas;
 }
