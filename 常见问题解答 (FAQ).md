@@ -253,7 +253,7 @@ const images = Array.from(document.querySelectorAll('img[src*="blob:https://gemi
 ```
 2. 修改去除水印的方法
 ```
-a. 新增新的水印图片，比如 images/bg_37.png
-b. 修改水印的位置坐标和大小
+a. 新增新的水印图片，比如 images/bg_95_96.png，宽95，高96
+b. 修改水印的位置坐标和大小,水印距离图片右边界192，距离底边界192
 c. 修改去水印的算法，适配新的水印图片 lib/removeWatermark.js
 ```
